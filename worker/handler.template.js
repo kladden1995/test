@@ -50,8 +50,28 @@ async function saveService(env,data,id=null){
   if(id){const out=await env.DB.prepare('UPDATE services SET name=?,description=?,price_from=?,active=?,sort_order=?,updated_at=CURRENT_TIMESTAMP WHERE id=?').bind(name,description,price,active,sortOrder,id).run();return out.meta?.changes?json({ok:true}):json({error:'Tjenesten finnes ikke.'},404);}
   const out=await env.DB.prepare('INSERT INTO services(name,description,price_from,active,sort_order) VALUES(?,?,?,?,?)').bind(name,description,price,active,sortOrder).run();return json({ok:true,id:out.meta?.last_row_id},201);
 }
+
+const forumCategories=['BMW','Andre bilmerker','Chiptuning','Motor og turbo','Diagnose','Bilkoding','Prosjekttråder','Kjøp og salg','Kundesupport'];
+const forumEscape=v=>String(v??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+function forumPage(content){return page('<!doctype html><html lang="nb"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Overtuned Forum</title><style>body{background:#10151d;color:#edf2f7;font:16px system-ui;margin:0}main{max-width:900px;margin:auto;padding:24px}a{color:#72caff}article,form{background:#1b2430;border:1px solid #344454;padding:18px;border-radius:10px;margin:12px 0}input,textarea,select,button{font:inherit;padding:10px;max-width:100%;box-sizing:border-box}input,textarea,select{display:block;width:100%;margin:8px 0;background:#10151d;color:white;border:1px solid #64748b}button{background:#72caff;color:#10151d;border:0;border-radius:6px}p{white-space:pre-wrap;overflow-wrap:anywhere}</style><main><nav><a href="/">OVERTUNED</a> / <a href="/forum">Forum</a></nav>'+content+'</main></html>');}
+async function forumRoute(request,env,url){
+ const db=env.FORUM_DB;
+ if(!db)return page('Forumet er under klargjøring.',503,'text/plain; charset=utf-8');
+ const path=url.pathname, e=forumEscape;
+ if(request.method!=='GET')return json({error:'Publisering er ikke aktivert ennå.'},403);
+ if(path==='/forum'||path==='/forum/'){
+ const category=url.searchParams.get('category')||'', q=clean(url.searchParams.get('q'),100);
+ const {results=[]}=await db.prepare("SELECT id,title,category,author,created_at FROM forum_topics WHERE hidden=0 AND (?='' OR category=?) AND (?='' OR instr(lower(title),lower(?))>0) ORDER BY id DESC LIMIT 50").bind(category,category,q,q).all();
+ return forumPage('<h1>Overtuned Forum</h1><p>Bil, tuning og teknisk fellesskap.</p><form method="get" action="/forum"><label>Søk<input name="q" value="'+e(q)+'"></label><label>Kategori<select name="category"><option value="">Alle</option>'+forumCategories.map(c=>'<option'+(c===category?' selected':'')+'>'+e(c)+'</option>').join('')+'</select></label><button>Søk</button></form><p>Innlogging og publisering åpnes etter sikkerhetskontroll.</p>'+ (results.length?results.map(t=>'<article><a href="/forum/topic/'+t.id+'">'+e(t.title)+'</a><p>'+e(t.category)+' · '+e(t.author)+' · '+e(t.created_at)+'</p></article>').join(''):'<p>Ingen tråder ennå.</p>'));
+ }
+ const match=path.match(/^\/forum\/topic\/(\d+)$/);
+ if(match){const t=await db.prepare('SELECT * FROM forum_topics WHERE id=? AND hidden=0').bind(match[1]).first();if(!t)return page('Tråden finnes ikke.',404,'text/plain; charset=utf-8');const {results=[]}=await db.prepare('SELECT author,body,created_at FROM forum_replies WHERE topic_id=? AND hidden=0 ORDER BY id LIMIT 100').bind(match[1]).all();return forumPage('<h1>'+e(t.title)+'</h1><article>'+e(t.author)+'<p>'+e(t.body)+'</p></article>'+results.map(r=>'<article>'+e(r.author)+'<p>'+e(r.body)+'</p></article>').join(''));}
+ return page('Fant ikke siden',404,'text/plain; charset=utf-8');
+}
+
 async function route(request,env){
   const url=new URL(request.url),path=url.pathname;
+  if(path==='/forum'||path.startsWith('/forum/'))return forumRoute(request,env,url);
   if(path==='/'||path==='/index.html')return page(HOME_HTML);
   if(path==='/assets/style.css')return page(SITE_CSS,200,'text/css; charset=utf-8');
   if(path==='/assets/site.js')return page(SITE_JS,200,'text/javascript; charset=utf-8');
