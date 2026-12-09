@@ -88,7 +88,7 @@ async function route(request,env){
   if(path==='/api/orders'&&request.method==='POST'){
     if(!sameOrigin(request))return json({error:'Ugyldig forespørsel.'},403);
     let data;try{data=await readJson(request);}catch{return json({error:'Ugyldig forespørsel.'},400);}
-    try{return json({ok:true,...await createOrder(env,{...data,from_public:true})},201);}catch(e){return json({error:e.message||'Forespørselen kunne ikke lagres.'},400);}
+    try{return json({ok:true,...await createOrder(env,{...data,status:'Ny',admin_note:'',from_public:true})},201);}catch(e){return json({error:e.message||'Forespørselen kunne ikke lagres.'},400);}
   }
   if(path==='/api/track'&&request.method==='GET'){
     const orderNo=clean(url.searchParams.get('order_no'),40).toUpperCase(),pin=clean(url.searchParams.get('pin'),8);if(!orderNo||!/^\d{6}$/.test(pin))return json({error:'Skriv inn forespørselsnummer og PIN.'},400);
