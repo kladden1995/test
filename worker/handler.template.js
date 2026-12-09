@@ -1,3 +1,4 @@
+import {forumAuth,forumUser,hash,cookie,setCookie,redirect} from './forum-auth.js';
 const HOME_HTML = __HOME_HTML__;
 const SITE_CSS = __SITE_CSS__;
 const SITE_JS = __SITE_JS__;
@@ -58,14 +59,32 @@ async function forumRoute(request,env,url){
  const db=env.FORUM_DB;
  if(!db)return page('Forumet er under klargjøring.',503,'text/plain; charset=utf-8');
  const path=url.pathname, e=forumEscape;
- if(request.method!=='GET')return json({error:'Publisering er ikke aktivert ennå.'},403);
+ if(path==='/forum/login'||path==='/forum/auth/callback')return forumAuth(request,env,url);
+ const user=await forumUser(request,db);
+ if(request.method==='POST'){
+ if(!user||!sameOrigin(request))return json({error:'Ingen tilgang'},403);
+ const raw=await request.text();if(raw.length>24000)return json({error:'For stor forespørsel'},413);
+ const d=new URLSearchParams(raw),body=clean(d.get('body'),5000),title=clean(d.get('title'),120),category=d.get('category');
+ if(path==='/forum/logout'){await db.prepare('DELETE FROM forum_sessions WHERE token_hash=?').bind(await hash(cookie(request,'ot_session'))).run();return redirect('/forum',[setCookie('ot_session','',0)]);}
+ if(path==='/forum/profile'){const name=clean(d.get('name'),40);if(name.length<3)return json({error:'Ugyldig navn'},400);await db.prepare('UPDATE forum_users SET display_name=? WHERE id=?').bind(name,user.id).run();return redirect('/forum');}
+ const mod=path.match(/^\/forum\/moderate\/(topic|reply)\/(\d+)$/);
+ if(mod){if(!['admin','moderator'].includes(user.role))return json({error:'Ingen tilgang'},403);const table=mod[1]==='topic'?'forum_topics':'forum_replies';await db.batch([db.prepare('UPDATE '+table+' SET hidden=1 WHERE id=?').bind(mod[2]),db.prepare('INSERT INTO forum_audit(actor,action,target) VALUES(?,?,?)').bind(user.id,'hide_'+mod[1],mod[2])]);return redirect('/forum');}
+ const reply=path.match(/^\/forum\/topic\/(\d+)\/reply$/);
+ if(!body||(!reply&&(path!=='/forum/new'||!title||!forumCategories.includes(category))))return json({error:'Ugyldig innlegg'},400);
+ const now=Date.now();const limit=await db.prepare('UPDATE forum_users SET last_post_at=? WHERE id=? AND banned=0 AND last_post_at<=?').bind(now,user.id,now-15000).run();if(!limit.meta?.changes)return json({error:'Vent 15 sekunder'},429);
+ if(reply){const out=await db.prepare('INSERT INTO forum_replies(topic_id,author,body,user_id) SELECT id,?,?,? FROM forum_topics WHERE id=? AND hidden=0').bind(user.display_name,body,user.id,reply[1]).run();if(!out.meta?.changes)return json({error:'Tråd finnes ikke'},404);return redirect('/forum/topic/'+reply[1]);}
+ const out=await db.prepare('INSERT INTO forum_topics(title,category,author,body,user_id) VALUES(?,?,?,?,?)').bind(title,category,user.display_name,body,user.id).run();return redirect('/forum/topic/'+out.meta.last_row_id);
+ }
+ if(request.method!=='GET')return json({error:'Ugyldig metode'},405);
+ const controls=user?'<p>Innlogget som '+e(user.display_name)+'</p><form method="post" action="/forum/logout"><button>Logg ut</button></form><form method="post" action="/forum/profile"><input name="name" maxlength="40" required value="'+e(user.display_name)+'"><button>Lagre navn</button></form><form method="post" action="/forum/new"><h2>Ny tråd</h2><input name="title" maxlength="120" required placeholder="Tittel"><select name="category">'+forumCategories.map(c=>'<option>'+e(c)+'</option>').join('')+'</select><textarea name="body" maxlength="5000" required></textarea><button>Publiser</button></form>':'<a href="/forum/login">Logg inn med Google</a>';
+ const moderate=(type,id)=>user&&['admin','moderator'].includes(user.role)?'<form method="post" action="/forum/moderate/'+type+'/'+id+'"><button>Skjul</button></form>':'';
  if(path==='/forum'||path==='/forum/'){
  const category=url.searchParams.get('category')||'', q=clean(url.searchParams.get('q'),100);
  const {results=[]}=await db.prepare("SELECT id,title,category,author,created_at FROM forum_topics WHERE hidden=0 AND (?='' OR category=?) AND (?='' OR instr(lower(title),lower(?))>0) ORDER BY id DESC LIMIT 50").bind(category,category,q,q).all();
- return forumPage('<h1>Overtuned Forum</h1><p>Bil, tuning og teknisk fellesskap.</p><form method="get" action="/forum"><label>Søk<input name="q" value="'+e(q)+'"></label><label>Kategori<select name="category"><option value="">Alle</option>'+forumCategories.map(c=>'<option'+(c===category?' selected':'')+'>'+e(c)+'</option>').join('')+'</select></label><button>Søk</button></form><p>Innlogging og publisering åpnes etter sikkerhetskontroll.</p>'+ (results.length?results.map(t=>'<article><a href="/forum/topic/'+t.id+'">'+e(t.title)+'</a><p>'+e(t.category)+' · '+e(t.author)+' · '+e(t.created_at)+'</p></article>').join(''):'<p>Ingen tråder ennå.</p>'));
+ return forumPage('<h1>Overtuned Forum</h1><p>Bil, tuning og teknisk fellesskap.</p><form method="get" action="/forum"><label>Søk<input name="q" value="'+e(q)+'"></label><label>Kategori<select name="category"><option value="">Alle</option>'+forumCategories.map(c=>'<option'+(c===category?' selected':'')+'>'+e(c)+'</option>').join('')+'</select></label><button>Søk</button></form>'+controls+ (results.length?results.map(t=>'<article><a href="/forum/topic/'+t.id+'">'+e(t.title)+'</a><p>'+e(t.category)+' · '+e(t.author)+' · '+e(t.created_at)+'</p></article>').join(''):'<p>Ingen tråder ennå.</p>'));
  }
  const match=path.match(/^\/forum\/topic\/(\d+)$/);
- if(match){const t=await db.prepare('SELECT * FROM forum_topics WHERE id=? AND hidden=0').bind(match[1]).first();if(!t)return page('Tråden finnes ikke.',404,'text/plain; charset=utf-8');const {results=[]}=await db.prepare('SELECT author,body,created_at FROM forum_replies WHERE topic_id=? AND hidden=0 ORDER BY id LIMIT 100').bind(match[1]).all();return forumPage('<h1>'+e(t.title)+'</h1><article>'+e(t.author)+'<p>'+e(t.body)+'</p></article>'+results.map(r=>'<article>'+e(r.author)+'<p>'+e(r.body)+'</p></article>').join(''));}
+ if(match){const t=await db.prepare('SELECT * FROM forum_topics WHERE id=? AND hidden=0').bind(match[1]).first();if(!t)return page('Tråden finnes ikke.',404,'text/plain; charset=utf-8');const {results=[]}=await db.prepare('SELECT id,author,body,created_at FROM forum_replies WHERE topic_id=? AND hidden=0 ORDER BY id LIMIT 100').bind(match[1]).all();return forumPage('<h1>'+e(t.title)+'</h1><article>'+e(t.author)+'<p>'+e(t.body)+'</p>'+moderate('topic',t.id)+'</article>'+results.map(r=>'<article>'+e(r.author)+'<p>'+e(r.body)+'</p>'+moderate('reply',r.id)+'</article>').join('')+(user?'<form method="post" action="/forum/topic/'+t.id+'/reply"><textarea name="body" maxlength="5000" required></textarea><button>Svar</button></form>':'<a href="/forum/login">Logg inn for å svare</a>'));}
  return page('Fant ikke siden',404,'text/plain; charset=utf-8');
 }
 
